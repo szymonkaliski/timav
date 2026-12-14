@@ -6,16 +6,29 @@
   "bin": {
     "timav": "./cli.js"
   },
+  "files": [
+    "cli.js",
+    "cache",
+    "habit",
+    "projects",
+    "stats",
+    "tags",
+    "utils"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "keywords": [],
   "author": "Szymon Kaliski <hi@szymonkaliski.com> (http://szymonkaliski.com)",
   "license": "MIT",
   "dependencies": {
+    "@googleapis/calendar": "^20.2.0",
     "chalk": "^3.0.0",
-    "d3-array": "^2.12.1",
-    "d3-scale": "^3.3.0",
+    "d3-array": "^3.2.5",
+    "d3-scale": "^4.0.3",
     "date-fns": "^2.30.0",
+    "debug": "^4.4.3",
     "env-paths": "^2.2.1",
-    "googleapis": "^47.0.0",
     "lodash": "^4.18.1",
     "mkdirp": "^1.0.4",
     "moment-timezone": "^0.5.48",

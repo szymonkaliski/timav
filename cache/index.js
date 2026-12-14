@@ -1,9 +1,11 @@
 const debug = require("debug")("cache");
 const fs = require("fs");
 const readline = require("readline");
-const { OAuth2Client } = require("google-auth-library");
 const { chain } = require("lodash");
-const { google } = require("googleapis");
+const {
+  auth: googleAuth,
+  calendar: googleCalendar,
+} = require("@googleapis/calendar");
 
 const { parseEvent } = require("../utils/parse");
 const {
@@ -15,6 +17,7 @@ const {
 } = require("../utils/paths");
 
 const SCOPES = ["https://www.googleapis.com/auth/calendar"];
+const calendarApi = googleCalendar("v3");
 
 // errors
 
@@ -66,15 +69,15 @@ const getSyncToken = ({ calendar }) => {
     return require(fileName).token;
   }
 
-  return { token: null, time: null };
+  return null;
 };
 
 const getNewToken = ({ calendar }, oauth2Client, callback) => {
   if (!process.stdin.isTTY) {
     return callback(
       new Error(
-        `no stored token for "${calendar}" and cannot prompt non-interactively; run \`timav cache\` in a terminal to authorize`
-      )
+        `no stored token for "${calendar}" and cannot prompt non-interactively; run \`timav cache\` in a terminal to authorize`,
+      ),
     );
   }
 
@@ -84,8 +87,12 @@ const getNewToken = ({ calendar }, oauth2Client, callback) => {
   });
 
   console.log("Authorize this app by visiting this url:", authUrl);
-  console.log("After authorizing, you'll be redirected to localhost (which won't load).");
-  console.log("Copy the full URL (or just the 'code' parameter) from the URL bar and paste it below.");
+  console.log(
+    "After authorizing, you'll be redirected to localhost (which won't load).",
+  );
+  console.log(
+    "Copy the full URL (or just the 'code' parameter) from the URL bar and paste it below.",
+  );
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -103,13 +110,20 @@ const getNewToken = ({ calendar }, oauth2Client, callback) => {
 
     oauth2Client.getToken(code, (err, token) => {
       if (err) {
-        debug("Error while trying to retrieve access token:", sanitizeError(err));
+        debug(
+          "Error while trying to retrieve access token:",
+          sanitizeError(err),
+        );
         return callback(err);
       }
 
-      oauth2Client.credentials = token;
+      try {
+        oauth2Client.credentials = token;
+        storeToken({ calendar }, token);
+      } catch (storeErr) {
+        return callback(storeErr);
+      }
 
-      storeToken({ calendar }, token);
       callback(null, oauth2Client);
     });
   });
@@ -118,17 +132,37 @@ const getNewToken = ({ calendar }, oauth2Client, callback) => {
 // auth
 
 const authorize = ({ calendar }, credentials, callback) => {
-  const clientSecret = credentials.installed.client_secret;
-  const clientId = credentials.installed.client_id;
-  const redirectUrl = "http://localhost";
+  if (
+    !credentials ||
+    !credentials.installed ||
+    !credentials.installed.client_id ||
+    !credentials.installed.client_secret
+  ) {
+    return callback(
+      new Error(
+        `Invalid credentials file ${CREDENTIALS_PATH}: expected installed.client_id and installed.client_secret`,
+      ),
+    );
+  }
 
-  const oauth2Client = new OAuth2Client(clientId, clientSecret, redirectUrl);
+  const oauth2Client = new googleAuth.OAuth2({
+    clientId: credentials.installed.client_id,
+    clientSecret: credentials.installed.client_secret,
+    redirectUri: "http://localhost",
+  });
 
   fs.readFile(tokenPath(calendar), (err, token) => {
     if (err) {
       getNewToken({ calendar }, oauth2Client, callback);
     } else {
-      oauth2Client.credentials = JSON.parse(token);
+      let parsedToken;
+      try {
+        parsedToken = JSON.parse(token);
+      } catch (parseErr) {
+        return callback(parseErr);
+      }
+
+      oauth2Client.credentials = parsedToken;
       callback(null, oauth2Client);
     }
   });
@@ -137,15 +171,12 @@ const authorize = ({ calendar }, credentials, callback) => {
 // calendar
 
 const getCalendars = (auth, callback) => {
-  const calendar = google.calendar("v3");
-  calendar.calendarList.list({ auth }, callback);
+  calendarApi.calendarList.list({ auth }, callback);
 };
 
 // events
 
 const getEvents = ({ auth, calendarId, pageToken, syncToken }, callback) => {
-  const calendar = google.calendar("v3");
-
   const config = {
     calendarId,
     auth,
@@ -161,12 +192,12 @@ const getEvents = ({ auth, calendarId, pageToken, syncToken }, callback) => {
     config.syncToken = syncToken;
   }
 
-  calendar.events.list(config, callback);
+  calendarApi.events.list(config, callback);
 };
 
 const getAllEvents = (
   { auth, calendarId, pageToken, syncToken, allEvents },
-  callback
+  callback,
 ) => {
   allEvents = allEvents || [];
 
@@ -195,7 +226,7 @@ const getAllEvents = (
         syncToken,
         allEvents: nextAllEvents,
       },
-      callback
+      callback,
     );
   });
 };
@@ -236,7 +267,7 @@ module.exports = (options) => {
       if (Number(status) === 410) {
         console.error(
           `Sync token for "${options.calendar}" is no longer valid (410 GONE). ` +
-            `Delete ${syncTokenPath(options.calendar)} and re-run to force a full re-sync.`
+            `Delete ${syncTokenPath(options.calendar)} and re-run to force a full re-sync.`,
         );
       }
 
@@ -261,74 +292,93 @@ module.exports = (options) => {
           return fail(err);
         }
 
-        const calendar = res.data.items.find(
-          ({ summary }) => summary === options.calendar
-        );
+        let calendar;
+        let prevSyncToken;
+        try {
+          calendar = res.data.items.find(
+            ({ summary }) => summary === options.calendar,
+          );
 
-        if (!calendar) {
-          return fail(new Error(`no matching calendar found: ${options.calendar}`));
+          if (!calendar) {
+            return fail(
+              new Error(`no matching calendar found: ${options.calendar}`),
+            );
+          }
+
+          prevSyncToken = getSyncToken({ calendar: options.calendar });
+        } catch (syncErr) {
+          return fail(syncErr);
         }
 
         getAllEvents(
           {
             auth,
             calendarId: calendar.id,
-            syncToken: getSyncToken({ calendar: options.calendar }),
+            syncToken: prevSyncToken,
           },
           (err, result) => {
             if (err) {
               return fail(err);
             }
 
-            const { events, syncToken } = result;
+            try {
+              const { events, syncToken } = result;
 
-            storeSyncToken({ calendar: options.calendar }, syncToken);
+              if (prevSyncToken && events.length === 0) {
+                storeSyncToken({ calendar: options.calendar }, syncToken);
+                debug("No changes");
+                return resolve();
+              }
 
-            if (events.length === 0) {
-              debug("No changes");
-              return resolve();
-            }
+              debug("API events\n", events);
 
-            debug("API events\n", events);
+              // full sync omits deleted events, so replace stored events instead of merging
+              const prevEvents = prevSyncToken
+                ? getStoredEvents({ calendar: options.calendar })
+                : [];
 
-            const prevEvents = getStoredEvents({ calendar: options.calendar });
+              const finalEvents = chain(prevEvents)
+                .map((e) => {
+                  const matchingEvent = events.find((e2) => e2.id === e.id);
 
-            const finalEvents = chain(prevEvents)
-              .map((e) => {
-                const matchingEvent = events.find((e2) => e2.id === e.id);
-
-                if (matchingEvent) {
-                  debug("Updated event\n", matchingEvent);
-                  return matchingEvent;
-                }
-
-                return e;
-              })
-              .concat(
-                events.filter((e) => {
-                  // new
-                  const matchingEvent = prevEvents.find((e2) => e2.id === e.id);
-
-                  if (!matchingEvent) {
-                    debug("New event\n", e);
+                  if (matchingEvent) {
+                    debug("Updated event\n", matchingEvent);
+                    return matchingEvent;
                   }
 
-                  return !matchingEvent;
+                  return e;
                 })
-              )
-              .filter((e) => e.status !== "cancelled")
-              .value();
+                .concat(
+                  events.filter((e) => {
+                    // new
+                    const matchingEvent = prevEvents.find(
+                      (e2) => e2.id === e.id,
+                    );
 
-            const parsedEvents = chain(finalEvents)
-              .map(parseEvent)
-              .sortBy((e) => e.start)
-              .value();
+                    if (!matchingEvent) {
+                      debug("New event\n", e);
+                    }
 
-            storeEvents({ calendar: options.calendar }, finalEvents);
-            storeParsedEvents({ calendar: options.calendar }, parsedEvents);
+                    return !matchingEvent;
+                  }),
+                )
+                .filter((e) => e.status !== "cancelled")
+                .value();
 
-            resolve();
-          }
+              const parsedEvents = chain(finalEvents)
+                .map(parseEvent)
+                .sortBy((e) => e.start)
+                .value();
+
+              storeEvents({ calendar: options.calendar }, finalEvents);
+              storeParsedEvents({ calendar: options.calendar }, parsedEvents);
+              storeSyncToken({ calendar: options.calendar }, syncToken);
+
+              resolve();
+            } catch (processErr) {
+              fail(processErr);
+            }
+          },
         );
       });
     });
